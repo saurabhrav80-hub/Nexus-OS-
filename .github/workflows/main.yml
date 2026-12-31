@@ -1,0 +1,87 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # Same signing key every time, so updates install over the old app
+      - name: Signing key
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NEXUS"
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git add debug.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
+
+      - name: Prepare app
+        run: |
+          mkdir www
+          cp "$(ls *.html | sort -V | tail -1)" www/index.html
+          cat > patch.js <<'JS'
+          const fs = require('fs');
+          // Android WebView ignores file downloads, so open the share sheet instead
+          function shim() {
+            const isFile = a => a.hasAttribute('download') && /^(blob|data):/.test(a.href);
+            async function save(href, name) {
+              try {
+                const blob = await (await fetch(href)).blob();
+                const data = await new Promise((ok, no) => {
+                  const r = new FileReader();
+                  r.onload = () => ok(r.result.split(',')[1]);
+                  r.onerror = no;
+                  r.readAsDataURL(blob);
+                });
+                const { Filesystem, Share } = window.Capacitor.Plugins;
+                const file = await Filesystem.writeFile({
+                  path: (name || 'nexus-file').replace(/[\/\\]/g, '_'), data, directory: 'CACHE' });
+                await Share.share({ files: [file.uri] });
+              } catch (e) { console.warn('save failed', e); }
+            }
+            const click = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+              if (isFile(this)) return save(this.href, this.download);
+              return click.call(this);
+            };
+            document.addEventListener('click', e => {
+              const a = e.target.closest && e.target.closest('a');
+              if (a && isFile(a)) { e.preventDefault(); save(a.href, a.download); }
+            }, true);
+          }
+          const p = 'www/index.html';
+          const html = fs.readFileSync(p, 'utf8');
+          fs.writeFileSync(p, html.replace('<head>', () => '<head><script>(' + shim + ')()</script>'));
+          JS
+          node patch.js
+
+      - name: Build APK
+        run: |
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 @capacitor/filesystem@8 @capacitor/share@8
+          echo '{"appId":"com.nexus.os","appName":"NEXUS OS","webDir":"www"}' > capacitor.config.json
+          npx cap add android
+          cat >> android/app/build.gradle <<'G'
+          android.signingConfigs.debug.storeFile = file("../../debug.keystore")
+          G
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: NEXUS-OS-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
